@@ -70,6 +70,40 @@ python3 -m harness run --docker-image ai-interviewer \
   Σ skill levels; ties break by candidate id ascending. Inconclusive is
   never treated as Not Author.
 
+## v2 additions
+
+v2 keeps the v1 core and every red-team gate unchanged, and adds a
+quality layer aimed at the Interview and Final Report judging rows:
+
+- **Commit-story reconstruction** (deterministic): from `git log
+  --numstat`, the brief and plan now use the order components appeared,
+  the largest change events, bug-fix clusters (fix/bug commit messages
+  grouped by area and time) and rewrite events (a file whose churn is
+  ≥1.5× its current size over ≥4 commits). At least two story questions
+  enter the plan; they ask about history the final code cannot reveal.
+- **Design-decision inventory** (deterministic): storage, concurrency,
+  framework, auth/session, external-service and testing choices are
+  detected from code/config, each with the plausible alternative. The
+  first detected decision replaces the generic structure question in
+  the plan ("uses a SQLite database — why that, rather than plain JSON
+  files…?"); a second can follow as a filler.
+- **Cross-answer consistency** (deterministic): factual claims in
+  answers (technology used/not used, stated counts) are logged; a later
+  answer that contradicts an earlier one on the same topic produces a
+  contradicted note citing **both** turns and surfaces in feedback as a
+  clarification point. It is never a verdict input by itself.
+- **Local model, on a leash** (optional): Qwen2.5-3B-Instruct (GGUF
+  Q4_K_M) via llama-cpp-python 0.3.38, temperature 0, fixed seed. It is
+  used only in `start()` (polishing brief statements, with every number
+  and name in a polished statement validated against its source) and in
+  `record()` (scoring answer depth 1–4 with a quote that must be a
+  verbatim substring of the answer). A model score can only lower a
+  skill level within the deterministic caps — never raise it, never
+  create evidence, never touch a verdict. Any failure (import, load,
+  timeout, bad JSON, invented quote) discards the model output and the
+  system behaves exactly as v1. Without the model the system is fully
+  deterministic; `harness repro` passes.
+
 ## What is stubbed / weak in v1
 
 - Answer judging is lexical (token overlap). A correct answer in very
@@ -79,6 +113,8 @@ python3 -m harness run --docker-image ai-interviewer \
   first line; unusual name spellings can miss (again → Inconclusive).
 - Test counting is pattern-based (`def test`, `test(`, `@Test`).
 - No local model yet (see BUILD_NOTES.md for the constraint any future
-  model must fit).
+  model must fit). *(Superseded in v2: an optional, leashed local model
+  now assists depth scoring and brief polish; see the v2 section above
+  and BUILD_NOTES.md.)*
 
 See `BUILD_NOTES.md` for validation results, timings and known gaps.

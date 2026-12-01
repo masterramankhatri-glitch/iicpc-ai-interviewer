@@ -65,3 +65,32 @@ All 12 interview runs (6 candidates × own job description and shared ranking jo
 description) and the rank run finished with exit code 0, `valid: true`, zero
 problems and zero warnings. A reproducibility run (`harness repro`) produced
 identical briefs, suggestions, feedback, notes and reports across two runs.
+
+## v2 addendum (2026-12-01)
+
+Measured on the v2 system, deterministic core (no model loaded), on the
+real sample candidates after the participant approved sample-data runs:
+
+- **Full-session peak memory (now recorded):** replaying the finished
+  demo runs' exact call sequences against `copilot.py` and reading the
+  child process VmHWM gives **18,792 kB ≈ 18.4 MB** (candidate_01) and
+  **18,752 kB ≈ 18.3 MB** (candidate_06) — the figure v1.1 had to leave
+  open. The v2 analysis (per-commit numstat, decision scan, claims log)
+  adds only ~3 MB over the v1.1 idle baseline of 15.7 MB.
+- **Start latency:** 2.5–5.2 s per candidate across the eight v2 runs
+  (demo + ranking job description; harness-measured, includes process
+  launch), vs 1.0–1.6 s for v1.1. The increase is the added per-commit
+  numstat parsing and the design-decision code scan, on a shared VM;
+  the limit is 600 s, so headroom is ~120×. All other methods stay in
+  the millisecond range, as in v1.1.
+- **With the local model loaded (optional v2 layer):** Qwen2.5-3B
+  Q4_K_M loads in 5–19 s on this VM (inside the 600 s preparation
+  budget; in Docker/stdio mode the model is loaded lazily on first
+  use, and a load failure simply disables it). Peak RSS with the model
+  resident was ~3.6 GB here (CPU, mmap); on the T4 machine the weights
+  occupy ~2 GB of the 16 GB VRAM. Per-call generation on this
+  CPU-starved VM (~1.5 shared cores) is ~1.2–1.6 tokens/s, so live
+  calls here mostly hit the 15 s advisory timeout and are discarded —
+  by design the deterministic result stands. On the T4 the same 3B
+  model generates orders of magnitude faster; per-call output is
+  capped at 160–220 tokens.
