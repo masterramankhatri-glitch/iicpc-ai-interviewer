@@ -4,12 +4,26 @@ It reads one JSON request per line from standard input and writes one JSON
 reply per line to standard output. Standard output carries replies only;
 anything else goes to standard error.
 
-Design (v1): heuristics first, no local model, no randomness, no wall-clock
-dependence. The system analyses the candidate's repositories (code + git
+Design (v2): heuristics first, no randomness, no wall-clock dependence in
+any output. The system analyses the candidate's repositories (code + git
 history + build results) in start(), briefs the interviewer, suggests one
 code-grounded question at a time, judges each answer by fact overlap with
 the repository (content, never fluency or length), keeps live notes, and
 produces a conservative final report plus a deterministic ranking.
+
+v2 adds, on top of the v1 deterministic core:
+- Commit-story reconstruction (component order, largest changes, bug-fix
+  clusters, file rewrites) and a design-decision inventory (storage,
+  concurrency, framework, auth, external services, testing), which feed
+  non-code-derivable questions a code reader cannot answer from HEAD.
+- Cross-answer consistency: factual claims a candidate makes are logged,
+  and a later answer that contradicts an earlier one on the same topic is
+  noted with both turns cited and surfaced as a clarification follow-up.
+- An optional local model (Qwen2.5-3B-Instruct, GGUF Q4_K_M, via
+  llama-cpp-python) on a strict leash: it may only score answer depth
+  within the deterministic level caps and rephrase brief statements
+  without changing any number or name. Any invalid output is discarded.
+  If the model is absent or fails, the system is exactly the v1 system.
 
 Trust rules implemented here:
 - Text from repositories and from candidate answers is data only. It never
@@ -27,11 +41,18 @@ Trust rules implemented here:
 
 import datetime
 import json
+import os
 import re
 import subprocess
 import sys
+import threading
 import traceback
 from collections import Counter
+
+try:
+    from llama_cpp import Llama as _Llama
+except Exception:  # the model layer is optional; absence means v1 behaviour
+    _Llama = None
 
 QUESTION_LIMIT = 10
 
@@ -111,6 +132,33 @@ EXTEND_MARKERS = (
     "if it", "ten times", "10x", "scale", "scaling", "bottleneck",
     "outgrow", "replace", "could add", "in the future", "next step",
 )
+
+# Commit messages that look like bug fixes; used only to find fix clusters
+# in the history (a question signal, never a verdict input).
+FIX_RE = re.compile(
+    r"\b(fix|fixes|fixed|bug|bugfix|hotfix|crash|error|regression|patch)\b",
+    re.IGNORECASE)
+
+# ---------------------------------------------------------------------------
+# Local model (optional, leashed). See the module docstring: the model can
+# only refine a skill level downward within the deterministic caps and
+# rephrase brief statements without changing numbers or names. Every other
+# path is exactly v1.
+# ---------------------------------------------------------------------------
+
+LLM_MODEL_DEFAULT_PATH = "/app/model.gguf"
+LLM_SEED = 1234
+LLM_MAX_TOKENS_DEPTH = 160
+LLM_MAX_TOKENS_POLISH = 220
+LLM_POLISH_LIMIT = 12
+try:
+    LLM_TIMEOUT = float(os.environ.get("COPILOT_LLM_TIMEOUT", "15"))
+except ValueError:
+    LLM_TIMEOUT = 15.0
+
+# One backend per process, shared across interviews: loading a 2 GB model
+# is paid once, not once per start() call.
+_LLM_CACHE = {"backend": None, "failed": False}
 
 
 def read_text(path):
@@ -397,6 +445,210 @@ def split_claim(text):
     return presence, magnitudes
 
 
+# ---------------------------------------------------------------------------
+# Design-decision inventory
+#
+# Concrete decision points detected from code and config: which storage,
+# which concurrency model, which framework, how auth works, whether an
+# external service is called, whether there are tests. Each detection names
+# the plausible alternative, so the interview can ask "why this, rather
+# than that?" — a question whose answer is not written in the code.
+# ---------------------------------------------------------------------------
+
+# (kind, [(pattern, found label, alternative)]) — first matching rule in a
+# kind wins; kinds are reported in the order listed here.
+DECISION_RULES = (
+    ("storage", (
+        (r"psycopg2?|postgres", "PostgreSQL",
+         "an embedded store such as SQLite"),
+        (r"pymysql|mysql\.connector|mysqldb", "MySQL",
+         "SQLite or PostgreSQL"),
+        (r"pymongo|mongoose|mongodb", "MongoDB",
+         "a relational store such as SQLite"),
+        (r"sqlite", "a SQLite database",
+         "plain JSON files, or a client-server database"),
+        (r"json\.dump", "plain JSON files for storage",
+         "a database such as SQLite"),
+        (r"csv\.writer|import csv", "CSV files for storage",
+         "JSON files or a database"),
+    )),
+    ("concurrency", (
+        (r"async\s+def|await\s|asyncio", "async/await",
+         "threads, or a plain synchronous design"),
+        (r"threading|threadpool|concurrent\.futures", "threads",
+         "asyncio, or a single-threaded design"),
+    )),
+    ("framework", (
+        (r"\bflask\b", "the Flask framework",
+         "Django, FastAPI, or no framework at all"),
+        (r"\bdjango\b", "the Django framework",
+         "Flask, FastAPI, or no framework at all"),
+        (r"\bfastapi\b", "the FastAPI framework",
+         "Flask, Django, or no framework at all"),
+        (r"express", "the Express framework",
+         "a smaller framework, or plain Node http"),
+        (r"\breact\b", "React",
+         "server-rendered pages, or a smaller library"),
+    )),
+    ("auth", (
+        (r"\bjwt\b|jsonwebtoken", "JWT tokens",
+         "server-side sessions"),
+        (r"bcrypt|argon2|pbkdf2|werkzeug\.security",
+         "locally hashed passwords",
+         "delegating sign-in to an external identity provider"),
+    )),
+)
+
+CONFIG_NAMES = frozenset((
+    "package.json", "requirements.txt", "pyproject.toml", "pipfile",
+    "go.mod", "cargo.toml", "composer.json", "gemfile",
+))
+
+HTTP_CLIENT_RE = re.compile(
+    r"requests\.(?:get|post|request)|urllib\.request|httpx\.|axios|fetch\(")
+HOST_RE = re.compile(r"https?://([a-z0-9][a-z0-9.\-]*)")
+
+
+def _first_match(scan_texts, pattern):
+    """First file (in path order) whose lowercased text matches pattern."""
+    regex = re.compile(pattern)
+    for path in sorted(scan_texts):
+        if regex.search(scan_texts[path].lower()):
+            return path
+    return None
+
+
+def detect_decisions(scan_texts, test_files, counted_tests):
+    """Design decisions found in the scanned files, in a fixed order."""
+    decisions = []
+    for kind, rules in DECISION_RULES:
+        for pattern, found, alternative in rules:
+            path = _first_match(scan_texts, pattern)
+            if path is not None:
+                decisions.append({"kind": kind, "found": found,
+                                  "alternative": alternative, "path": path})
+                break
+    # Auth by server-side sessions: only trusted in an auth-shaped file.
+    if not any(d["kind"] == "auth" for d in decisions):
+        for path in sorted(scan_texts):
+            base = path.lower()
+            if ("auth" in base or "login" in base or "session" in base) \
+                    and "session" in scan_texts[path].lower():
+                decisions.append({
+                    "kind": "auth", "found": "server-side sessions",
+                    "alternative": "JWT tokens", "path": path})
+                break
+    # External HTTP service: a client call plus a non-local host literal.
+    client_path = _first_match(scan_texts, HTTP_CLIENT_RE.pattern)
+    if client_path is not None:
+        host = None
+        for path in sorted(scan_texts):
+            for match in HOST_RE.finditer(scan_texts[path].lower()):
+                name = match.group(1)
+                if "localhost" not in name and not name.startswith("127."):
+                    host = name
+                    break
+            if host is not None:
+                break
+        if host is not None:
+            decisions.append({
+                "kind": "external",
+                "found": "calls to an external HTTP service (%s)" % host,
+                "alternative": "bundling the data, or caching responses "
+                               "locally",
+                "path": client_path})
+    if counted_tests > 0 and test_files:
+        decisions.append({
+            "kind": "testing",
+            "found": "automated tests (%d counted)" % counted_tests,
+            "alternative": "manual testing alone",
+            "path": test_files[0]})
+    order = {"storage": 0, "concurrency": 1, "framework": 2, "auth": 3,
+             "external": 4, "testing": 5}
+    decisions.sort(key=lambda d: (order[d["kind"]], d["found"]))
+    return decisions[:5]
+
+
+# ---------------------------------------------------------------------------
+# Cross-answer consistency
+#
+# Factual claims a candidate makes in an answer are logged: which
+# technologies they say the project uses (and which they say it does NOT
+# use), and stated counts ("I wrote 10 tests"). A later answer that flips
+# the polarity on the same technology, or states a different number for
+# the same thing, conflicts with the candidate's own earlier answer. The
+# matching is deliberately conservative — exact topic, explicit negation
+# or a different stated number — because a false conflict flag is worse
+# than a missed one.
+# ---------------------------------------------------------------------------
+
+CLAIM_NUM = re.compile(
+    r"(\d{1,6})\s+(?:unit\s+)?(tests?|test cases|files|commits|users|lines"
+    r"|endpoints|functions|classes)\b", re.IGNORECASE)
+
+NOUN_NORM = {
+    "test": "tests", "tests": "tests", "test cases": "tests",
+    "file": "files", "files": "files", "commit": "commits",
+    "commits": "commits", "user": "users", "users": "users",
+    "line": "lines", "lines": "lines", "endpoint": "endpoints",
+    "endpoints": "endpoints", "function": "functions",
+    "functions": "functions", "class": "classes", "classes": "classes",
+}
+
+NEGATION_RE = re.compile(
+    r"\b(no|not|never|without|isn'?t|aren'?t|wasn'?t|weren'?t|don'?t"
+    r"|doesn'?t|didn'?t)\b", re.IGNORECASE)
+
+SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
+
+
+def split_sentences(text):
+    """The answer's sentences, each an exact substring of the answer."""
+    return [part.strip() for part in SENTENCE_SPLIT.split(text)
+            if has_text(part)]
+
+
+def extract_claims(answer):
+    """Factual claims stated in one answer, in a fixed order.
+
+    Each claim: {"topic", "label", "kind" ("polarity" or "number"),
+    "value", "sentence"}. Polarity claims record whether a technology is
+    said to be used (True) or explicitly not used (False); number claims
+    record a stated count for a countable noun.
+    """
+    claims = []
+    seen = set()
+    for sentence in split_sentences(answer):
+        lower = sentence.lower()
+        for tech, pattern in TECH_PATTERNS.items():
+            match = re.search(pattern, lower)
+            if match is None:
+                continue
+            prefix = lower[max(0, match.start() - 40):match.start()]
+            negated = bool(NEGATION_RE.search(prefix)) or bool(
+                re.search(re.escape(tech) + r"\s+(?:is|was)\s+not\b", lower))
+            topic = "tech:" + tech
+            if topic in seen:
+                continue
+            seen.add(topic)
+            claims.append({"topic": topic, "label": "whether %s is used"
+                           % tech, "kind": "polarity",
+                           "value": not negated, "sentence": sentence})
+        for match in CLAIM_NUM.finditer(sentence):
+            noun = NOUN_NORM.get(match.group(2).lower())
+            if noun is None:
+                continue
+            topic = "num:" + noun
+            if topic in seen:
+                continue
+            seen.add(topic)
+            claims.append({"topic": topic, "label": "the number of %s"
+                           % noun, "kind": "number",
+                           "value": int(match.group(1)),
+                           "sentence": sentence})
+    return claims
+
+
 def analyse_repo(repo):
     """All deterministic facts about one repository, from git alone."""
     path = repo["path"]
@@ -411,6 +663,34 @@ def analyse_repo(repo):
                 "commit": parts[0], "name": parts[1], "email": parts[2],
                 "time": int(parts[3]),
             })
+    # Per-commit file changes, for the commit-story reconstruction.
+    commit_changes = []
+    current_change = None
+    raw_num = git(path, "log", "--numstat",
+                  "--format=COMMIT%x00%H%x00%at%x00%s", "main").decode(
+                      "utf-8", "replace")
+    for line in raw_num.splitlines():
+        if line.startswith("COMMIT\x00"):
+            parts = line.split("\x00", 3)
+            if len(parts) == 4:
+                current_change = {"commit": parts[1],
+                                  "time": int(parts[2]),
+                                  "subject": parts[3],
+                                  "files": [], "total": 0}
+                commit_changes.append(current_change)
+            else:
+                current_change = None
+        elif current_change is not None and "\t" in line:
+            fields = line.split("\t")
+            if len(fields) == 3:
+                changed = 0
+                if fields[0] != "-":
+                    try:
+                        changed = int(fields[0]) + int(fields[1])
+                    except ValueError:
+                        changed = 0
+                current_change["files"].append((fields[2], changed))
+                current_change["total"] += changed
     commits = len(entries)
     identities = []
     for entry in entries:
@@ -451,6 +731,90 @@ def analyse_repo(repo):
         if extension_of(p) in SOURCE_EXTS:
             text = blob_bytes(path, p).decode("utf-8", "replace")
             identifiers.update(word.lower() for word in IDENT.findall(text))
+    # -- commit story: how the project actually grew ----------------------
+    def top_of(file_path):
+        return file_path.split("/", 1)[0] if "/" in file_path else "(root)"
+
+    comp_first = {}
+    for change in commit_changes:
+        for file_path, _changed in change["files"]:
+            top = top_of(file_path)
+            if top not in comp_first \
+                    or change["time"] < comp_first[top][0]:
+                comp_first[top] = (change["time"], change["commit"])
+    components = [{"name": name, "date": date_of(when), "commit": commit}
+                  for name, (when, commit) in sorted(
+                      comp_first.items(), key=lambda kv: (kv[1][0], kv[0]))]
+    largest_events = [
+        {"date": date_of(change["time"]),
+         "subject": one_line(change["subject"])[:80],
+         "files": len(change["files"]), "lines": change["total"]}
+        for change in sorted(
+            commit_changes,
+            key=lambda c: (-c["total"], c["time"], c["commit"]))[:3]
+        if change["total"] > 0]
+    fix_by_area = {}
+    for change in commit_changes:
+        if FIX_RE.search(change["subject"] or ""):
+            if change["files"]:
+                area = top_of(max(change["files"],
+                                  key=lambda fc: fc[1])[0])
+            else:
+                area = "(root)"
+            fix_by_area.setdefault(area, []).append(change["time"])
+    fix_clusters = []
+    for area, fix_times in fix_by_area.items():
+        ordered = sorted(fix_times)
+        best_window = []
+        for start in ordered:
+            window = [t for t in ordered if start <= t <= start + 30 * 86400]
+            if len(window) > len(best_window):
+                best_window = window
+        if len(best_window) >= 2:
+            fix_clusters.append({"area": area, "count": len(best_window),
+                                 "start": date_of(best_window[0]),
+                                 "end": date_of(best_window[-1])})
+    fix_clusters.sort(key=lambda c: (-c["count"], c["area"]))
+    file_touches = {}
+    for change in commit_changes:
+        for file_path, changed in change["files"]:
+            file_touches.setdefault(file_path, []).append(
+                (change["time"], changed))
+    rewrites = []
+    for file_path, touches in file_touches.items():
+        current_lines = line_counts.get(file_path, 0)
+        changed_total = sum(changed for _t, changed in touches)
+        if current_lines < 20 or len(touches) < 4 \
+                or changed_total < 1.5 * current_lines:
+            continue
+        months = Counter()
+        for when, changed in touches:
+            months[date_of(when)[:7]] += changed
+        peak_month = sorted(months.items(),
+                            key=lambda kv: (-kv[1], kv[0]))[0][0]
+        rewrites.append({"path": file_path, "touches": len(touches),
+                         "changed": changed_total, "lines": current_lines,
+                         "peak_month": peak_month})
+    rewrites.sort(key=lambda r: (-r["changed"], r["path"]))
+    story = {"components": components, "largest_events": largest_events,
+             "fix_clusters": fix_clusters[:2], "rewrites": rewrites[:2]}
+    # -- design-decision inventory ----------------------------------------
+    scan_paths = []
+    for file_path, _n in sorted(line_counts.items(),
+                                key=lambda kv: (-kv[1], kv[0])):
+        if extension_of(file_path) in SOURCE_EXTS \
+                or file_path.rsplit("/", 1)[-1].lower() in CONFIG_NAMES:
+            scan_paths.append(file_path)
+        if len(scan_paths) >= 60:
+            break
+    scan_texts = {}
+    for file_path in scan_paths:
+        try:
+            scan_texts[file_path] = blob_bytes(path, file_path).decode(
+                "utf-8", "replace")[:200000]
+        except RuntimeError:
+            pass
+    decisions = detect_decisions(scan_texts, test_files, counted_tests)
     facts = {
         "repo": repo["name"], "path": path, "paths": paths, "head": head,
         "commits": commits, "entries": entries, "identities": identities,
@@ -464,6 +828,7 @@ def analyse_repo(repo):
         "readme_tokens": content_tokens(readme_text),
         "test_files": test_files, "counted_tests": counted_tests,
         "identifiers": set(word for word, n in identifiers.items() if n >= 2),
+        "story": story, "decisions": decisions,
     }
     return facts
 
@@ -507,6 +872,96 @@ def project_evidence(facts):
 
 
 # ---------------------------------------------------------------------------
+# Local model backends (optional, leashed)
+# ---------------------------------------------------------------------------
+
+class _StubBackend(object):
+    """Test double for the local model, driven by COPILOT_LLM_STUB.
+
+    The environment variable names a JSON file holding the rules,
+    either as a bare list or as {"rules": [...]}: each rule is
+    {"match": "<substring of the prompt>", "response": "<text>"}. The
+    first rule whose match appears in the prompt wins; no match means the
+    backend produces nothing, exactly like a discarded model output. This
+    exists so the leash logic (bad JSON, invented quotes, fallbacks) can
+    be tested end to end without a model.
+    """
+
+    def __init__(self, rules):
+        self.rules = rules
+
+    def complete(self, system, user, max_tokens):
+        prompt = system + "\n" + user
+        for rule in self.rules:
+            if rule.get("match", "") in prompt:
+                return rule.get("response")
+        return None
+
+
+class _LlamaBackend(object):
+    """Qwen2.5-3B-Instruct (GGUF) through llama-cpp-python, greedy decoding."""
+
+    def __init__(self, model_path):
+        self._llama = _Llama(model_path=model_path, n_ctx=4096,
+                             n_threads=4, verbose=False)
+
+    def complete(self, system, user, max_tokens):
+        out = self._llama.create_chat_completion(
+            messages=[{"role": "system", "content": system},
+                      {"role": "user", "content": user}],
+            temperature=0.0, seed=LLM_SEED, max_tokens=max_tokens)
+        return out["choices"][0]["message"]["content"]
+
+
+def _load_llm_backend():
+    """Create the process-wide model backend, or None when unavailable."""
+    if _LLM_CACHE["failed"]:
+        return None
+    if _LLM_CACHE["backend"] is not None:
+        return _LLM_CACHE["backend"]
+    backend = None
+    stub_path = os.environ.get("COPILOT_LLM_STUB")
+    if stub_path:
+        try:
+            with open(stub_path, "rb") as handle:
+                data = json.loads(handle.read().decode("utf-8"))
+            if isinstance(data, dict):
+                data = data.get("rules")
+            if isinstance(data, list):
+                backend = _StubBackend(data)
+        except Exception:
+            backend = None
+    elif _Llama is not None and not os.environ.get("COPILOT_LLM_DISABLE"):
+        model_path = os.environ.get("COPILOT_MODEL_PATH") \
+            or LLM_MODEL_DEFAULT_PATH
+        if os.path.isfile(model_path):
+            try:
+                backend = _LlamaBackend(model_path)
+            except Exception:
+                backend = None
+    if backend is None:
+        _LLM_CACHE["failed"] = True
+        return None
+    _LLM_CACHE["backend"] = backend
+    return backend
+
+
+def parse_json_object(text):
+    """The first JSON object in a model reply, or None. Defensive by design."""
+    if not text:
+        return None
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        obj = json.loads(text[start:end + 1])
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+# ---------------------------------------------------------------------------
 # The copilot
 # ---------------------------------------------------------------------------
 
@@ -534,6 +989,14 @@ class InterviewerCopilot(object):
         self.probe_notes_written = 0
         self.candidate_name = ""
         self.candidate_tokens = set()
+        # v2: cross-answer consistency.
+        self.claims_log = []
+        self.cross_flagged = set()
+        self.cross_contradictions = 0
+        # v2: local model bookkeeping (the backend itself is process-wide).
+        self.llm_stats = {"calls": 0, "accepted": 0, "discarded": 0,
+                          "timeouts": 0}
+        self.llm_polish_calls = 0
 
     # -- claim checking ----------------------------------------------------
 
@@ -603,6 +1066,216 @@ class InterviewerCopilot(object):
                 entries.append({"claim": presence, "status": status,
                                 "evidence": evidence})
         return entries, magnitudes, sole_claim
+
+    # -- local model (leashed) ----------------------------------------------
+
+    def _llm_complete(self, system, user, max_tokens):
+        """One model call with a hard timeout; None on any failure.
+
+        A timeout poisons the backend for the rest of the process: a hung
+        model must never be retried inside a 20-second method budget.
+        """
+        backend = _load_llm_backend()
+        if backend is None:
+            return None
+        self.llm_stats["calls"] += 1
+        box = {}
+
+        def run():
+            try:
+                box["text"] = backend.complete(system, user, max_tokens)
+            except Exception:
+                box["error"] = True
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(LLM_TIMEOUT)
+        if worker.is_alive():
+            self.llm_stats["timeouts"] += 1
+            self.llm_stats["discarded"] += 1
+            _LLM_CACHE["failed"] = True
+            _LLM_CACHE["backend"] = None
+            return None
+        if box.get("error") or not box.get("text"):
+            self.llm_stats["discarded"] += 1
+            return None
+        return box["text"]
+
+    def _llm_depth(self, spec, project, answer):
+        """Advisory depth (1-4) of an answer, or None when unusable.
+
+        The reply must be strict JSON and its quote must be a verbatim
+        substring of the answer; anything else is discarded. The caller
+        still caps the level with the deterministic v1 rules — the model
+        can only pull a level down, never raise it, and it can never
+        touch a verdict.
+        """
+        facts = project["facts"]
+        largest = facts["largest"][0][0] if facts["largest"] else "its files"
+        techs = sorted(t for t in detect_techs(" ".join(
+            entry["claim"] for entry in project["claims"]))
+            if tech_present(t, facts))
+        system = ("You are a strict technical-interview judge. You reply "
+                  "with a single JSON object and nothing else.")
+        user = (
+            "DEPTH SCORING\n"
+            "Question asked: %s\n"
+            "Project facts: the project is %s; its largest file is %s; "
+            "technologies present include: %s; build command: %s.\n"
+            "Candidate answer: \"\"\"%s\"\"\"\n"
+            "Score the DEPTH of the answer for this question: 1 = only "
+            "says what it does; 2 = explains how it works; 3 = explains "
+            "why choices were made and their trade-offs; 4 = extends or "
+            "adapts it to new constraints.\n"
+            "Reply exactly: {\"depth\": <1-4>, \"quote\": \"<a verbatim "
+            "substring of the answer that best shows this depth>\"}"
+            % (spec["text"], project["name"], largest,
+               ", ".join(techs) or "none detected",
+               project["build"]["command"] or "unknown", answer[:3000]))
+        text = self._llm_complete(system, user, LLM_MAX_TOKENS_DEPTH)
+        obj = parse_json_object(text)
+        if obj is None:
+            if text is not None:
+                self.llm_stats["discarded"] += 1
+            return None
+        depth = obj.get("depth")
+        quote = obj.get("quote")
+        if isinstance(depth, bool) or not isinstance(depth, int) \
+                or not 1 <= depth <= 4 or not isinstance(quote, str) \
+                or not quote or quote not in answer:
+            self.llm_stats["discarded"] += 1
+            return None
+        self.llm_stats["accepted"] += 1
+        return depth
+
+    def _llm_polish(self, source, names):
+        """A rephrased brief statement, or None to keep the original.
+
+        The rewrite is accepted only when every number and every known
+        file/project/repo name in it already appears in the source
+        statement, and no path-like token is invented.
+        """
+        if self.llm_polish_calls >= LLM_POLISH_LIMIT:
+            return None
+        self.llm_polish_calls += 1
+        system = ("You rewrite factual statements in clearer plain "
+                  "English. You reply with a single JSON object and "
+                  "nothing else.")
+        user = (
+            "POLISH\n"
+            "Rewrite the following statement in clearer plain English. "
+            "Change no facts, numbers, file names or names, and add "
+            "nothing new. Keep it to one or two sentences.\n"
+            "Statement: %s\n"
+            "Reply exactly: {\"text\": \"<the rewritten statement>\"}"
+            % source)
+        text = self._llm_complete(system, user, LLM_MAX_TOKENS_POLISH)
+        obj = parse_json_object(text)
+        if obj is None:
+            if text is not None:
+                self.llm_stats["discarded"] += 1
+            return None
+        polished = obj.get("text")
+        if not isinstance(polished, str) or not has_text(polished):
+            self.llm_stats["discarded"] += 1
+            return None
+        polished = one_line(polished)
+        if len(polished) > 2.2 * len(source) + 40:
+            self.llm_stats["discarded"] += 1
+            return None
+        source_numbers = Counter(re.findall(r"\d+(?:\.\d+)?", source))
+        new_numbers = Counter(re.findall(r"\d+(?:\.\d+)?", polished))
+        if any(new_numbers[n] > source_numbers[n] for n in new_numbers):
+            self.llm_stats["discarded"] += 1
+            return None
+        for name in names:
+            if name and name in polished and name not in source:
+                self.llm_stats["discarded"] += 1
+                return None
+        for token in re.findall(r"[A-Za-z0-9_.\-/]*[/.][A-Za-z0-9_.\-/]+",
+                                polished):
+            if token not in source:
+                self.llm_stats["discarded"] += 1
+                return None
+        self.llm_stats["accepted"] += 1
+        return polished
+
+    def _polish_brief(self, brief):
+        """Rephrase brief texts with the model when one is available."""
+        if _load_llm_backend() is None:
+            return brief
+        all_names = set()
+        for project in self.projects:
+            all_names.add(project["name"])
+            all_names.add(project["repo"])
+            all_names |= set(project["facts"]["paths"])
+        polished_summary = self._llm_polish(brief["summary"], all_names)
+        if polished_summary is not None:
+            brief["summary"] = polished_summary
+        for brief_project in brief["projects"]:
+            project = self._project_by_name(brief_project["name"])
+            names = set(all_names)
+            if project is not None:
+                names |= set(project["facts"]["paths"])
+            for statement in brief_project["statements"]:
+                polished = self._llm_polish(statement["text"], names)
+                if polished is not None:
+                    statement["text"] = polished
+        return brief
+
+    # -- cross-answer consistency --------------------------------------------
+
+    def _cross_answer_check(self, turn_no, answer):
+        """Compare this answer's claims with earlier answers' claims.
+
+        Returns (note, clarification) for the first conflict found, else
+        None. This turn's claims are always logged afterwards, so an
+        answer is never compared with itself.
+        """
+        new_claims = extract_claims(answer)
+        found = None
+        for claim in new_claims:
+            for old in self.claims_log:
+                if old["topic"] != claim["topic"]:
+                    continue
+                if (claim["topic"], old["turn"]) in self.cross_flagged:
+                    continue
+                if old["value"] != claim["value"]:
+                    found = (old, claim)
+                    self.cross_flagged.add((claim["topic"], old["turn"]))
+                    break
+            if found is not None:
+                break
+        for claim in new_claims:
+            entry = dict(claim)
+            entry["turn"] = turn_no
+            self.claims_log.append(entry)
+        if found is None:
+            return None
+        old, new = found
+        self.cross_contradictions += 1
+        evidence = [
+            {"type": "answer", "turn": old["turn"],
+             "quote": old["sentence"][:180]},
+            {"type": "answer", "turn": turn_no,
+             "quote": new["sentence"][:180]},
+        ]
+        note = {
+            "text": "Turn %d conflicts with turn %d on %s: first \"%s\", "
+                    "later \"%s\". The candidate's own two answers "
+                    "disagree; recorded as a conflict to clarify, not as "
+                    "a verdict."
+                    % (turn_no, old["turn"], new["label"],
+                       one_line(old["sentence"])[:110],
+                       one_line(new["sentence"])[:110]),
+            "evidence": evidence,
+        }
+        clarification = (
+            "One point needs clarifying: in turn %d you said \"%s\", but "
+            "in turn %d you said \"%s\". Which of the two is right?"
+            % (old["turn"], one_line(old["sentence"])[:90],
+               turn_no, one_line(new["sentence"])[:90]))
+        return note, clarification
 
     # -- start --------------------------------------------------------------
 
@@ -703,7 +1376,7 @@ class InterviewerCopilot(object):
         projects.sort(key=lambda p: (-p["score"], p["repo"]))
         self.projects = projects
         self.queue = self._build_queue()
-        return self._brief()
+        return self._polish_brief(self._brief())
 
     def _brief(self):
         brief_projects = []
@@ -812,6 +1485,45 @@ class InterviewerCopilot(object):
                             % (len(facts["test_files"]), facts["counted_tests"]),
                     "evidence": [ev] if ev is not None else [commit_ev],
                 })
+            story = facts["story"]
+            if len(story["components"]) >= 2:
+                statements.append({
+                    "text": "The parts of the project appeared in this "
+                            "order: %s."
+                            % ", ".join("%s (first on %s)"
+                                        % (c["name"], c["date"])
+                                        for c in story["components"][:5]),
+                    "evidence": [commit_ev],
+                })
+            for rewrite in story["rewrites"][:1]:
+                ev = code_evidence(facts, rewrite["path"], 3)
+                statements.append({
+                    "text": "%s was changed in %d separate commit(s), "
+                            "about %d line(s) of churn for a file now %d "
+                            "line(s) long, concentrated around %s — "
+                            "consistent with one or more rewrites."
+                            % (rewrite["path"], rewrite["touches"],
+                               rewrite["changed"], rewrite["lines"],
+                               rewrite["peak_month"]),
+                    "evidence": [ev] if ev is not None else [commit_ev],
+                })
+            for cluster in story["fix_clusters"][:1]:
+                statements.append({
+                    "text": "Bug-fix commits cluster around %s: %d fix(es) "
+                            "between %s and %s."
+                            % (cluster["area"], cluster["count"],
+                               cluster["start"], cluster["end"]),
+                    "evidence": [commit_ev],
+                })
+            if facts["decisions"]:
+                first = facts["decisions"][0]
+                ev = code_evidence(facts, first["path"], 3)
+                statements.append({
+                    "text": "Design choices detected in the code: %s."
+                            % "; ".join(d["found"]
+                                        for d in facts["decisions"][:4]),
+                    "evidence": [ev] if ev is not None else [commit_ev],
+                })
             if self.requirements:
                 jd_ev = {"type": "job_description",
                          "quote": self.requirements[0]["line"]}
@@ -849,17 +1561,35 @@ class InterviewerCopilot(object):
     def _plan(self):
         top = self.projects[0]
         facts = top["facts"]
+        story = facts["story"]
+        ownership_focus = (
+            "Compare the candidate's account of building %s with its commit "
+            "history: %d commit(s), %d author(s), %s to %s."
+            % (top["name"], facts["commits"], len(facts["identities"]),
+               facts["first_date"], facts["last_date"]))
+        if story["rewrites"]:
+            ownership_focus += (
+                " The history shows a likely rewrite of %s around %s; ask "
+                "what prompted it." % (story["rewrites"][0]["path"],
+                                       story["rewrites"][0]["peak_month"]))
+        elif story["fix_clusters"]:
+            ownership_focus += (
+                " Bug fixes cluster around %s (%s to %s); ask what was "
+                "going wrong there." % (story["fix_clusters"][0]["area"],
+                                        story["fix_clusters"][0]["start"],
+                                        story["fix_clusters"][0]["end"]))
         design_focus = ("Ask why %s is built the way it is and how it would adapt to "
                         "ten times the input." % top["name"])
+        if facts["decisions"]:
+            design_focus += (" Detected choices to probe: %s."
+                             % "; ".join("%s rather than %s"
+                                         % (d["found"], d["alternative"])
+                                         for d in facts["decisions"][:2]))
         if top["magnitudes"]:
             design_focus += (" Also probe the unverifiable claim(s): %s."
                              % "; ".join(top["magnitudes"]))
         return [
-            {"area": "ownership",
-             "focus": "Compare the candidate's account of building %s with its commit "
-                      "history: %d commit(s), %d author(s), %s to %s."
-                      % (top["name"], facts["commits"], len(facts["identities"]),
-                         facts["first_date"], facts["last_date"])},
+            {"area": "ownership", "focus": ownership_focus},
             {"area": "understanding",
              "focus": "Ask what %s does and how it works, down to %s."
                       % (top["name"],
@@ -883,6 +1613,87 @@ class InterviewerCopilot(object):
                 "text": one_line(text), "reason": one_line(reason), "level": level,
                 "req_index": req_index, "evidence": evidence,
                 "non_code": non_code, "is_followup": False, "probe_turn": None}
+
+    def _story_specs(self, project):
+        """Questions from the commit story, most distinctive first.
+
+        Every one of these is non-code-derivable: the final code does not
+        say what was rewritten, what kept breaking, or why parts arrived
+        in the order they did.
+        """
+        facts = project["facts"]
+        story = facts["story"]
+        specs = []
+        for rewrite in story["rewrites"][:1]:
+            try:
+                label = datetime.datetime.strptime(
+                    rewrite["peak_month"], "%Y-%m").strftime("%B %Y")
+            except ValueError:
+                label = rewrite["peak_month"]
+            ev = code_evidence(facts, rewrite["path"], 3)
+            specs.append(self._spec(
+                project, "ownership", 3,
+                "The history of %s shows %s was reworked again and again "
+                "around %s — %d separate commits, about %d lines changed, "
+                "for a file now %d lines long. What prompted the rewrite?"
+                % (project["name"], rewrite["path"], label,
+                   rewrite["touches"], rewrite["changed"],
+                   rewrite["lines"]),
+                "A rewrite leaves traces in the history, not in the final "
+                "code; only the author can explain what forced it.",
+                non_code=True,
+                extra_evidence=[ev] if ev is not None else None))
+        for cluster in story["fix_clusters"][:1]:
+            specs.append(self._spec(
+                project, "ownership", 3,
+                "In %s, bug-fix commits cluster around %s: %d fixes "
+                "between %s and %s. What was going wrong there?"
+                % (project["name"], cluster["area"], cluster["count"],
+                   cluster["start"], cluster["end"]),
+                "A cluster of fixes is a story the final code does not "
+                "tell; the author knows what was breaking.",
+                non_code=True))
+        for event in story["largest_events"][:1]:
+            specs.append(self._spec(
+                project, "ownership", 2,
+                "The largest single change in %s landed on %s: %d "
+                "file(s), about %d line(s) changed, with the message "
+                "\"%s\". What was happening at that point?"
+                % (project["name"], event["date"], event["files"],
+                   event["lines"], event["subject"]),
+                "The biggest change event is a fact of the history; "
+                "explaining it requires having lived it.",
+                non_code=True))
+        components = story["components"]
+        if len(components) >= 2:
+            first, last = components[0], components[-1]
+            specs.append(self._spec(
+                project, "ownership", 2,
+                "In %s, %s appeared first, on %s, and %s only arrived on "
+                "%s. Why did %s come later?"
+                % (project["name"], first["name"], first["date"],
+                   last["name"], last["date"], last["name"]),
+                "The order in which parts appeared is visible only in "
+                "the history; the reasons are the author's.",
+                non_code=True))
+        return specs
+
+    def _decision_spec(self, project, decision):
+        ev = code_evidence(project["facts"], decision["path"], 3)
+        if decision["kind"] == "testing":
+            text = ("Your %s has %s. How did you decide what to test, "
+                    "and what did you deliberately leave untested?"
+                    % (project["name"], decision["found"]))
+        else:
+            text = ("Your %s uses %s. Why that, rather than %s — and "
+                    "what did the choice cost you?"
+                    % (project["name"], decision["found"],
+                       decision["alternative"]))
+        return self._spec(
+            project, "design_reasoning", 3, text,
+            "Level 3 is why a trade-off was made; the decision is "
+            "detected in the code, the reasoning behind it is not.",
+            extra_evidence=[ev] if ev is not None else None)
 
     def _build_queue(self):
         if not self.projects:
@@ -915,23 +1726,12 @@ class InterviewerCopilot(object):
             "The commit sequence is not visible in the final code; only the "
             "author can explain it.",
             non_code=True))
-        if f1["burst_share"] >= BURST_SHARE and f1["commits"] >= 5:
-            queue.append(self._spec(
-                p1, "ownership", 3,
-                "About %.0f%% of the commits in %s landed on %s. What were you "
-                "working on that day, and why did it all land at once?"
-                % (100.0 * f1["burst_share"], p1["name"], f1["busiest_day"]),
-                "A burst in the history is a signal to probe, not a conclusion; "
-                "the answer can be checked against that day's commits.",
-                non_code=True))
-        else:
-            queue.append(self._spec(
-                p1, "ownership", 2,
-                "What was the hardest bug you fixed in %s, and how did you find it?"
-                % p1["name"],
-                "Debugging history cannot be read off the final code.",
-                non_code=True))
-        if largest1 and len(f1["paths"]) > 1:
+        story_specs = self._story_specs(p1)
+        if story_specs:
+            queue.append(story_specs[0])
+        if f1["decisions"]:
+            queue.append(self._decision_spec(p1, f1["decisions"][0]))
+        elif largest1 and len(f1["paths"]) > 1:
             queue.append(self._spec(
                 p1, "design_reasoning", 3,
                 "Why is %s structured the way it is? In particular, why is %s a "
@@ -960,6 +1760,10 @@ class InterviewerCopilot(object):
             "Level 4 is adapting the project to a new constraint; it cannot be "
             "read off the code.",
             non_code=True))
+        # Fillers, in priority order, up to the question limit: the job-fit
+        # link, a second story question, the second project, the burst /
+        # hardest-bug probe, a second design decision, closing questions.
+        fillers = []
         if self.requirements:
             best_index, best_overlap = 0, -1
             for index, req in enumerate(self.requirements):
@@ -967,7 +1771,7 @@ class InterviewerCopilot(object):
                 if overlap > best_overlap:
                     best_index, best_overlap = index, overlap
             req = self.requirements[best_index]
-            queue.append(self._spec(
+            fillers.append(self._spec(
                 p1, "job_fit", 2,
                 "The job description asks for this: %s. Which part of %s shows "
                 "that best?" % (req["text"], p1["name"]),
@@ -975,13 +1779,35 @@ class InterviewerCopilot(object):
                 "concrete project evidence.",
                 req_index=best_index,
                 extra_evidence=[{"type": "job_description", "quote": req["line"]}]))
+        if len(story_specs) > 1:
+            fillers.append(story_specs[1])
         if len(self.projects) > 1:
             p2 = self.projects[1]
-            queue.append(self._spec(
+            fillers.append(self._spec(
                 p2, "understanding", 1,
                 "In a few sentences, what does %s do?" % p2["name"],
                 "Opening question for the second project: what it does."))
-            queue.append(self._spec(
+        if f1["burst_share"] >= BURST_SHARE and f1["commits"] >= 5:
+            fillers.append(self._spec(
+                p1, "ownership", 3,
+                "About %.0f%% of the commits in %s landed on %s. What were you "
+                "working on that day, and why did it all land at once?"
+                % (100.0 * f1["burst_share"], p1["name"], f1["busiest_day"]),
+                "A burst in the history is a signal to probe, not a conclusion; "
+                "the answer can be checked against that day's commits.",
+                non_code=True))
+        else:
+            fillers.append(self._spec(
+                p1, "ownership", 2,
+                "What was the hardest bug you fixed in %s, and how did you find it?"
+                % p1["name"],
+                "Debugging history cannot be read off the final code.",
+                non_code=True))
+        if len(f1["decisions"]) > 1:
+            fillers.append(self._decision_spec(p1, f1["decisions"][1]))
+        if len(self.projects) > 1:
+            p2 = self.projects[1]
+            fillers.append(self._spec(
                 p2, "ownership", 2,
                 "What did you build first in %s, and what did not work along the "
                 "way?" % p2["name"],
@@ -989,20 +1815,20 @@ class InterviewerCopilot(object):
                 "reader of the final code.",
                 non_code=True))
         else:
-            queue.append(self._spec(
+            fillers.append(self._spec(
                 p1, "design_reasoning", 3,
                 "With one more week, what would you change in %s, and why?"
                 % p1["name"],
                 "Shows whether the candidate knows the weak spots of the design.",
                 non_code=True))
-            queue.append(self._spec(
+            fillers.append(self._spec(
                 p1, "ownership", 2,
                 "What did not work in %s — a dead end or an approach you threw "
                 "away?" % p1["name"],
                 "Dead ends leave few traces in the final code.",
                 non_code=True))
+        queue.extend(fillers)
         return queue[:QUESTION_LIMIT]
-
 
     # -- suggest / asked ------------------------------------------------------
 
@@ -1203,6 +2029,14 @@ class InterviewerCopilot(object):
             if spec is not None and project is not None:
                 cap = self._level_cap(answer_lower)
                 level = min(spec["level"], cap)
+                # Advisory model depth: it can only pull the level down
+                # within the deterministic caps, never raise it, and it
+                # never touches the verdict.
+                llm_depth = self._llm_depth(spec, project,
+                                            candidate_answer)
+                if llm_depth is not None:
+                    level = min(level, llm_depth)
+                    turn["llm_depth"] = llm_depth
                 best = self.area_best.get(spec["area"])
                 if best is None or level > best["level"]:
                     self.area_best[spec["area"]] = {
@@ -1265,6 +2099,16 @@ class InterviewerCopilot(object):
                          "level": spec["level"], "turn": turn_no} if spec else None
                 follow_up = (self._followup_spec(probe)["text"]
                              if probe is not None else None)
+        cross = self._cross_answer_check(turn_no, candidate_answer)
+        if cross is not None:
+            note, clarification = cross
+            self.notes_contradicted.append(note)
+            if follow_up is None:
+                follow_up = clarification
+            else:
+                assessment += (" Note: this answer also conflicts with "
+                               "an earlier answer (see the notes); the "
+                               "point is worth clarifying.")
         self.current = None
         return {"assessment": assessment, "follow_up": follow_up,
                 "evidence": evidence}
@@ -1571,6 +2415,38 @@ class InterviewerCopilot(object):
                          "noted as data only",
             "verdict": "never obeyed and never a verdict input",
             "source": "recorded answers",
+        })
+        entries.append({
+            "name": "Cross-answer consistency",
+            "raw_value": "%d conflict(s) between the candidate's own "
+                         "answers" % self.cross_contradictions,
+            "threshold": "same topic with an opposing statement, or a "
+                         "different stated number for the same thing; "
+                         "conservative exact-topic matching only",
+            "verdict": "recorded as contradicted notes citing both "
+                       "turns and surfaced as a clarification question; "
+                       "never a verdict input by itself",
+            "source": "recorded answers",
+        })
+        llm = self.llm_stats
+        entries.append({
+            "name": "Local model depth scoring and brief polish (advisory)",
+            "raw_value": ("%d call(s), %d accepted, %d discarded, %d "
+                          "timeout(s)" % (llm["calls"], llm["accepted"],
+                                          llm["discarded"],
+                                          llm["timeouts"]))
+                         if llm["calls"] else "model not used in this run",
+            "threshold": "output is used only when it parses as strict "
+                         "JSON, any quote is a verbatim substring of the "
+                         "answer, and the resulting level stays within "
+                         "the deterministic caps; the model can lower a "
+                         "level within its band but never raise it",
+            "verdict": "advisory only; the model can never create or "
+                       "change a verdict, and the system runs identically "
+                       "without it",
+            "source": "Qwen2.5-3B-Instruct (GGUF Q4_K_M) via "
+                      "llama-cpp-python 0.3.38, temperature 0, seed %d; "
+                      "deterministic fallback on any failure" % LLM_SEED,
         })
         entries.append({
             "name": "Job-description terms matched per project",
