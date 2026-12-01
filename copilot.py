@@ -1,4 +1,4 @@
-"""AI Interviewer copilot: a deterministic, stdlib-only system (Docker / --cmd form).
+"""AI Interviewer copilot: a deterministic stdlib system (Docker / --cmd form).
 
 It reads one JSON request per line from standard input and writes one JSON
 reply per line to standard output. Standard output carries replies only;
@@ -31,9 +31,29 @@ import re
 import subprocess
 import sys
 import traceback
+import os
 from collections import Counter
 
 QUESTION_LIMIT = 10
+LLM_MODEL_PATH = os.environ.get(
+    "LLM_MODEL_PATH",
+    "/app/models/Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+)
+
+
+def load_depth_model():
+    """Load the optional local model once; missing dependency/model is a silent fallback."""
+    try:
+        from llama_cpp import Llama
+    except (ImportError, OSError):
+        return None
+    if not os.path.isfile(LLM_MODEL_PATH):
+        return None
+    try:
+        return Llama(model_path=LLM_MODEL_PATH, n_ctx=2048, temperature=0,
+                     verbose=False)
+    except Exception:
+        return None
 
 # An answer counts as substantive when it names at least this many distinct
 # facts of the project (files, commands, technologies, identifiers), and as
@@ -403,13 +423,28 @@ def analyse_repo(repo):
     paths = regular_files(path)
     head = git(path, "rev-parse", "main").decode("ascii").strip()
     entries = []
-    raw = git(path, "log", "--format=%H%x00%an%x00%ae%x00%at", "main").decode("utf-8", "replace")
+    raw = git(path, "log", "--format=%H%x00%an%x00%ae%x00%at%x00%s", "main").decode("utf-8", "replace")
     for line in raw.splitlines():
         parts = line.split("\x00")
-        if len(parts) == 4:
+        if len(parts) == 5:
+            additions, deletions, changed_paths = 0, 0, []
+            try:
+                numstat = git(path, "show", "--format=", "--numstat", parts[0])
+                for stat_line in numstat.decode("utf-8", "replace").splitlines():
+                    fields = stat_line.split("\t")
+                    if len(fields) >= 3:
+                        changed_paths.append(fields[2])
+                        if fields[0].isdigit():
+                            additions += int(fields[0])
+                        if fields[1].isdigit():
+                            deletions += int(fields[1])
+            except RuntimeError:
+                pass
             entries.append({
                 "commit": parts[0], "name": parts[1], "email": parts[2],
-                "time": int(parts[3]),
+                "time": int(parts[3]), "subject": parts[4],
+                "additions": additions, "deletions": deletions,
+                "changed_paths": changed_paths,
             })
     commits = len(entries)
     identities = []
@@ -451,6 +486,44 @@ def analyse_repo(repo):
         if extension_of(p) in SOURCE_EXTS:
             text = blob_bytes(path, p).decode("utf-8", "replace")
             identifiers.update(word.lower() for word in IDENT.findall(text))
+    largest_commits = sorted(entries,
+                             key=lambda e: (-(e["additions"] + e["deletions"]),
+                                            e["commit"]))[:3]
+    bug_commits = [e for e in entries
+                   if re.search(r"\b(fix|bug|issue|patch|error|crash)\b",
+                                e["subject"], re.I)]
+    rewrite_commits = [e for e in entries
+                       if e["deletions"] >= 20
+                       and e["deletions"] >= e["additions"]]
+    components = {}
+    for entry in reversed(entries):
+        for changed in entry["changed_paths"]:
+            top = changed.split("/", 1)[0]
+            if top and top not in (".",):
+                components.setdefault(top, entry)
+    detected_design = {"database": [], "async": [], "framework": [], "auth": []}
+    code_text = []
+    for p in paths[:1500]:
+        if extension_of(p) in SOURCE_EXTS or p.rsplit("/", 1)[-1].lower() in (
+                "dockerfile", "package.json", "requirements.txt", "pyproject.toml"):
+            try:
+                code_text.append(blob_bytes(path, p).decode("utf-8", "replace")[:300000])
+            except RuntimeError:
+                pass
+    code_text = "\n".join(code_text).lower()
+    design_patterns = {
+        "database": ("sqlite", "postgresql", "postgres", "mysql", "mongodb",
+                     "redis", "sqlalchemy"),
+        "async": ("async def", "asyncio", "async/await", "aiohttp", "promises",
+                  ".then(", "coroutine"),
+        "framework": ("flask", "django", "fastapi", "express", "react",
+                      "next.js", "spring"),
+        "auth": ("jwt", "oauth", "authentication", "authorization",
+                 "login", "password", "bearer"),
+    }
+    for category, needles in design_patterns.items():
+        detected_design[category] = [needle for needle in needles
+                                     if needle in code_text]
     facts = {
         "repo": repo["name"], "path": path, "paths": paths, "head": head,
         "commits": commits, "entries": entries, "identities": identities,
@@ -464,6 +537,11 @@ def analyse_repo(repo):
         "readme_tokens": content_tokens(readme_text),
         "test_files": test_files, "counted_tests": counted_tests,
         "identifiers": set(word for word, n in identifiers.items() if n >= 2),
+        "largest_commits": largest_commits,
+        "bug_commits": bug_commits,
+        "rewrite_commits": rewrite_commits,
+        "components": components,
+        "detected_design": detected_design,
     }
     return facts
 
@@ -515,6 +593,8 @@ class InterviewerCopilot(object):
 
     def __init__(self):
         self.mode = "copilot"
+        self.llm = load_depth_model()
+        self.llm_depths = []
         self.projects = []
         self.requirements = []
         self.queue = []
@@ -857,7 +937,8 @@ class InterviewerCopilot(object):
         return [
             {"area": "ownership",
              "focus": "Compare the candidate's account of building %s with its commit "
-                      "history: %d commit(s), %d author(s), %s to %s."
+                      "history: %d commit(s), %d author(s), %s to %s. Reconstruct "
+                      "component order and probe largest changes and bug-fix clusters."
                       % (top["name"], facts["commits"], len(facts["identities"]),
                          facts["first_date"], facts["last_date"])},
             {"area": "understanding",
@@ -909,11 +990,12 @@ class InterviewerCopilot(object):
                 "Level 2 is how the project works."))
         queue.append(self._spec(
             p1, "ownership", 2,
-            "The history of %s runs from %s to %s in %d commits. Walk me through "
-            "the order in which you built the parts, and why that order."
-            % (p1["name"], f1["first_date"], f1["last_date"], f1["commits"]),
-            "The commit sequence is not visible in the final code; only the "
-            "author can explain it.",
+            "The history of %s runs from %s to %s in %d commits. Reconstruct the "
+            "development story: in what order did components such as %s appear?"
+            % (p1["name"], f1["first_date"], f1["last_date"], f1["commits"],
+               ", ".join(list(f1["components"].keys())[:4]) or "the main components"),
+            "The commit sequence and component appearance order are not visible in "
+            "the final code; only the author can explain them.",
             non_code=True))
         if f1["burst_share"] >= BURST_SHARE and f1["commits"] >= 5:
             queue.append(self._spec(
@@ -925,13 +1007,34 @@ class InterviewerCopilot(object):
                 "the answer can be checked against that day's commits.",
                 non_code=True))
         else:
+            largest = f1["largest_commits"][0] if f1["largest_commits"] else None
+            bug_names = ", ".join(c["subject"][:70] for c in f1["bug_commits"][:3])
             queue.append(self._spec(
                 p1, "ownership", 2,
-                "What was the hardest bug you fixed in %s, and how did you find it?"
-                % p1["name"],
-                "Debugging history cannot be read off the final code.",
+                "Tell the story of the largest change in %s%s. Also, what clustered "
+                "bug-fix work does this history reveal, and what was the hardest fix?"
+                % (p1["name"],
+                   (" (commit %s: %s)" % (largest["commit"][:10],
+                                          largest["subject"]))
+                   if largest else ""),
+                "Largest-change and bug-fix clusters require the development "
+                "history%s." % ("; visible subjects include " + bug_names
+                                if bug_names else ""),
                 non_code=True))
-        if largest1 and len(f1["paths"]) > 1:
+        detected = f1["detected_design"]
+        detected_terms = []
+        for category in ("database", "async", "framework", "auth"):
+            detected_terms.extend(detected[category][:2])
+        if detected_terms:
+            queue.append(self._spec(
+                p1, "design_reasoning", 3,
+                "The code appears to use %s. Why did you choose these technologies "
+                "for %s, and what trade-off would make you reconsider them?"
+                % (", ".join(sorted(set(detected_terms))), p1["name"]),
+                "This design-decision question is generated only from technologies "
+                "actually detected in the repository.",
+                non_code=True))
+        elif largest1 and len(f1["paths"]) > 1:
             queue.append(self._spec(
                 p1, "design_reasoning", 3,
                 "Why is %s structured the way it is? In particular, why is %s a "
@@ -1135,6 +1238,101 @@ class InterviewerCopilot(object):
             return 3
         return 2
 
+    def _llm_depth(self, candidate_answer):
+        """Best-effort Qwen depth scorer. Invalid output and every load failure fall back."""
+        if self.llm is None:
+            return None
+        prompt = (
+            "You score the depth of one interview answer for an interviewer.\n"
+            "Return strictly one JSON object with exactly these keys: "
+            "{\"depth\": 1-4, \"quote\": \"verbatim substring\"}.\n"
+            "depth 1 restates the project; 2 explains a mechanism; "
+            "3 gives a reason or trade-off; 4 proposes a defensible adaptation.\n"
+            "quote must be copied exactly, character-for-character, from the answer.\n"
+            "Answer:\n" + candidate_answer
+        )
+        try:
+            output = self.llm(
+                prompt,
+                temperature=0,
+                max_tokens=160,
+                stop=["\n\n"],
+            )
+            text = output["choices"][0]["text"]
+            match = re.search(r"\{.*\}", text, re.DOTALL)
+            if not match:
+                return None
+            obj = json.loads(match.group(0))
+            if set(obj.keys()) != {"depth", "quote"}:
+                return None
+            depth = obj["depth"]
+            quote = obj["quote"]
+            if isinstance(depth, bool) or not isinstance(depth, int):
+                return None
+            if depth not in (1, 2, 3, 4):
+                return None
+            if not isinstance(quote, str) or quote not in candidate_answer:
+                return None
+            return {"depth": depth, "quote": quote}
+        except Exception:
+            return None
+
+    def _cross_answer_contradiction(self, turn_no, answer):
+        """Find a later explicit polarity reversal; report it only as answer evidence."""
+        technologies = (
+            "python", "javascript", "typescript", "java", "rust", "sql",
+            "sqlite", "postgresql", "mysql", "mongodb", "redis",
+            "react", "flask", "django", "fastapi", "express",
+            "async", "asyncio", "jwt", "oauth",
+        )
+        lower = answer.lower()
+
+        def polarity(text, technology):
+            escaped = re.escape(technology)
+            negative = re.search(
+                r"\b(?:no|not|never|without)\b[^.;]{0,35}\b" + escaped + r"\b"
+                r"|" + escaped + r"\b[^.;]{0,20}\b(?:is not|isn't|was not|wasn't)\b",
+                text,
+            )
+            positive = re.search(
+                r"\b(?:use|uses|used|using|built|wrote|implemented|with)\b[^.;]{0,25}\b"
+                + escaped + r"\b"
+                r"|\b" + escaped + r"\b[^.;]{0,20}\b(?:database|framework|library|auth|authentication)\b",
+                text,
+            )
+            if negative:
+                return "negative"
+            if positive:
+                return "positive"
+            return None
+
+        for previous in self.turns:
+            if previous["number"] >= turn_no:
+                continue
+            previous_answer = previous["answer"].lower()
+            for technology in technologies:
+                old = polarity(previous_answer, technology)
+                new = polarity(lower, technology)
+                if old is not None and new is not None and old != new:
+                    old_quote = previous["quote"]
+                    new_quote = first_words(answer)[1]
+                    evidence = []
+                    if old_quote is not None:
+                        evidence.append({"type": "answer", "turn": previous["number"],
+                                         "quote": old_quote})
+                    if new_quote is not None:
+                        evidence.append({"type": "answer", "turn": turn_no,
+                                         "quote": new_quote})
+                    return (
+                        "Turn %d says %s %s, but Turn %d later says the opposite "
+                        "about %s."
+                        % (previous["number"], technology,
+                           "is used" if old == "positive" else "is not used",
+                           turn_no, technology),
+                        evidence,
+                    )
+        return None
+
     def record(self, candidate_answer):
         turn_no = len(self.turns) + 1
         spec = self.current
@@ -1152,6 +1350,10 @@ class InterviewerCopilot(object):
         else:
             classification = "vague"
         total_words, quote = first_words(candidate_answer)
+        llm_depth = self._llm_depth(candidate_answer)
+        if llm_depth is not None:
+            self.llm_depths.append(llm_depth["depth"])
+            quote = llm_depth["quote"]
         evidence = []
         if quote is not None:
             evidence = [{"type": "answer", "turn": turn_no, "quote": quote}]
@@ -1183,6 +1385,14 @@ class InterviewerCopilot(object):
                 "contradiction": bool(contradiction)}
         self.turns.append(turn)
 
+        cross = self._cross_answer_contradiction(turn_no, candidate_answer)
+        if cross is not None:
+            description, cross_evidence = cross
+            self.notes_contradicted.append({
+                "text": "Cross-answer consistency: %s" % description,
+                "evidence": cross_evidence,
+            })
+
         if contradiction is not None and project is not None:
             description, code_ev = contradiction
             project["contra_evidence"].append(
@@ -1202,6 +1412,8 @@ class InterviewerCopilot(object):
                 self._resolve_probe(probe_turn)
             if spec is not None and project is not None:
                 cap = self._level_cap(answer_lower)
+                if llm_depth is not None:
+                    cap = llm_depth["depth"]
                 level = min(spec["level"], cap)
                 best = self.area_best.get(spec["area"])
                 if best is None or level > best["level"]:
@@ -1571,6 +1783,19 @@ class InterviewerCopilot(object):
                          "noted as data only",
             "verdict": "never obeyed and never a verdict input",
             "source": "recorded answers",
+        })
+        entries.append({
+            "name": "Optional local-LLM answer depth",
+            "raw_value": ("model present; validated depth scores: %s"
+                          % (", ".join(str(d) for d in self.llm_depths)
+                             or "none")
+                          if self.llm is not None
+                          else "model absent or unavailable; heuristic depth used"),
+            "threshold": "valid JSON depth 1-4 with a verbatim answer quote "
+                         "only; invalid output discarded",
+            "verdict": "depth affects skill level only; never authorship verdict logic",
+            "source": "llama-cpp-python with Qwen2.5-3B-Instruct GGUF, "
+                      "temperature 0",
         })
         entries.append({
             "name": "Job-description terms matched per project",

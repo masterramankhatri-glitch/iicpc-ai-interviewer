@@ -1,4 +1,4 @@
-# AI Interviewer — v1 system (Docker / stdio form)
+# AI Interviewer — v2 system (Docker / stdio form)
 
 A deterministic, stdlib-only interviewer copilot for the IICPC Winter AI
 Hackathon'26 "AI Interviewer" track. It speaks the starter kit's JSON-lines
@@ -27,6 +27,11 @@ docker build -t ai-interviewer system/
 python3 -m harness run --docker-image ai-interviewer \
   --candidate <candidate-folder> --script <script.json>
 ```
+
+In v2, the Docker image optionally installs `llama-cpp-python==0.3.16` and
+downloads a Qwen2.5-3B-Instruct Q4_K_M GGUF model. If the package or model is
+absent, all answer scoring and verdict behavior remains the original
+deterministic heuristic behavior.
 
 ## Design summary
 
