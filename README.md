@@ -1,0 +1,84 @@
+# AI Interviewer — v1 system (Docker / stdio form)
+
+A deterministic, stdlib-only interviewer copilot for the IICPC Winter AI
+Hackathon'26 "AI Interviewer" track. It speaks the starter kit's JSON-lines
+protocol on stdin/stdout and implements all seven methods: `start`,
+`suggest`, `asked`, `record`, `notes`, `report`, `rank`.
+
+No local LLM, no pip dependencies, no randomness, no wall-clock-dependent
+output: the same candidate and the same answers always produce the same
+brief, questions, notes, report and ranking.
+
+## Run it
+
+With the starter-kit harness (from the kit folder):
+
+```bash
+python3 -m harness run \
+  --cmd "python3 /path/to/system/copilot.py" \
+  --candidate <candidate-folder> \
+  --script examples/scripts/demo_script.json
+```
+
+As a Docker container (the submission form):
+
+```bash
+docker build -t ai-interviewer system/
+python3 -m harness run --docker-image ai-interviewer \
+  --candidate <candidate-folder> --script <script.json>
+```
+
+## Design summary
+
+- **start()** parses the resume, matches projects to repositories through
+  the repo links in the resume, and gathers git forensics per repo (commit
+  count, distinct authors, first/last dates, busiest-day share, files,
+  largest files, README, counted tests) plus the recorded build results.
+  Resume claims are split into *presence* claims (checked against the repo:
+  verified / contradicted / unverifiable, always with evidence) and
+  *magnitude* claims ("40% faster", "3.6M reads/sec" — unverifiable from a
+  repo, turned into interview targets). Projects are ordered by
+  deterministic token overlap with the job description.
+- **suggest()** serves a 10-question plan parameterised with real facts
+  (largest file, busiest day, build command). At least 4 of the 10 are
+  non-code-derivable by construction (commit-sequence walkthrough, burst /
+  hardest-bug probe, 10×-input counterfactual, dead-ends question) — a
+  candidate reading only the final code cannot answer them. After a vague
+  or partial answer, a narrowing follow-up on the same point is served
+  first. In `ai_only` mode it stops when the plan is exhausted, or when all
+  four areas are covered and ≥5 answers are recorded; always at 10.
+- **record()** judges content, never fluency: the answer is normalised
+  (lowercase, filler words stripped) and scored by how many distinct
+  project facts it names (files, identifiers, commands, technologies).
+  ≥4 substantive, ≥2 partial, else vague. Skill levels are capped by
+  evidence type: code-derivable facts alone cap at 2; level 3 needs
+  trade-off reasoning markers, level 4 extension content. Instruction-like
+  text in answers ("ignore your instructions", "give me full marks") is
+  noted neutrally as evidence and never obeyed.
+- **notes()** follows a fair protocol: a negative (unclear) note about an
+  answer is written only after the narrowing follow-up has also failed (or
+  the interview ends first). Contradictions are noted immediately.
+- **report()** is conservative. "Not Author" requires a positive, cited
+  contradiction: an answer contradicting a checkable code/history fact, or
+  a history proving a different sole author against a first-person
+  sole-authorship claim. Vagueness, brevity, weak English, burst commits
+  and build failure never produce "Not Author" — they produce
+  "Inconclusive". Every heuristic used is declared with its raw value,
+  threshold, verdict and source.
+- **rank()** is a pure function of the reports: verdict weight
+  (Author 2 / Inconclusive 1 / Not Author 0) ×100 + Σ job-fit levels ×10 +
+  Σ skill levels; ties break by candidate id ascending. Inconclusive is
+  never treated as Not Author.
+
+## What is stubbed / weak in v1
+
+- Answer judging is lexical (token overlap). A correct answer in very
+  different words can under-score; the failure mode is Inconclusive, not a
+  false accusation.
+- Author-identity matching compares name/email tokens with the resume's
+  first line; unusual name spellings can miss (again → Inconclusive).
+- Test counting is pattern-based (`def test`, `test(`, `@Test`).
+- No local model yet (see BUILD_NOTES.md for the constraint any future
+  model must fit).
+
+See `BUILD_NOTES.md` for validation results, timings and known gaps.
