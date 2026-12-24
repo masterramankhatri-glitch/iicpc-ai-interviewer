@@ -9,6 +9,9 @@ No local LLM, no pip dependencies, no randomness, no wall-clock-dependent
 output: the same candidate and the same answers always produce the same
 brief, questions, notes, report and ranking.
 
+[![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/masterramankhatri-glitch/iicpc-ai-interviewer?utm_source=readme&utm_medium=badge)
+[![Architecture diagram of masterramankhatri-glitch/iicpc-ai-interviewer](https://gitdiagram.com/masterramankhatri-glitch/iicpc-ai-interviewer/diagram.png)](https://gitdiagram.com/masterramankhatri-glitch/iicpc-ai-interviewer?utm_source=readme&utm_medium=picture)
+
 ## Run it
 
 With the starter-kit harness (from the kit folder):
@@ -118,3 +121,5 @@ quality layer aimed at the Interview and Final Report judging rows:
   and BUILD_NOTES.md.)*
 
 See `BUILD_NOTES.md` for validation results, timings and known gaps.
+
+
