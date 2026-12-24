@@ -1,4 +1,4 @@
-# AI Interviewer — v1 system (Docker / stdio form)
+# AI Interviewer — v1 system (Docker / stdio form) [![Ask Devin](https://img.shields.io/badge/Ask%20Devin-DeepWiki-000000?style=for-the-badge)](https://deepwiki.com/masterramankhatri-glitch/iicpc-ai-interviewer/1-overview)
 
 A deterministic, stdlib-only interviewer copilot for the IICPC Winter AI
 Hackathon'26 "AI Interviewer" track. It speaks the starter kit's JSON-lines
