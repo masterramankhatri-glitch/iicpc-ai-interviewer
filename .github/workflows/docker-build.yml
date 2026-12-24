@@ -1,0 +1,24 @@
+name: docker-build
+on:
+  workflow_dispatch:
+  push:
+    paths: ["Dockerfile", "system/Dockerfile", "copilot.py", "system/copilot.py"]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image (Dockerfile at root or system/)
+        run: |
+          if [ -f Dockerfile ]; then CTX=.; elif [ -f system/Dockerfile ]; then CTX=system; else echo "No Dockerfile found"; exit 1; fi
+          echo "Build context: $CTX"
+          docker build -t ai-interviewer "$CTX"
+      - name: Image size
+        run: docker images ai-interviewer
+      - name: Smoke test - rank method over stdio
+        run: |
+          echo '{"method":"rank","params":{"job_description":"Python dev","reports":[]}}' \
+            | docker run --rm -i ai-interviewer
+      - name: Smoke test - model file present in image
+        run: docker run --rm --entrypoint sh ai-interviewer -c 'ls -lh /app/ && python -c "import llama_cpp; print(llama_cpp.__version__)"'
