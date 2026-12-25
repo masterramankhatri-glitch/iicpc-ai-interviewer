@@ -931,7 +931,7 @@ def _load_llm_backend():
                 backend = _StubBackend(data)
         except Exception:
             backend = None
-    elif _Llama is not None and not os.environ.get("COPILOT_LLM_DISABLE"):
+    elif _Llama is not None and os.environ.get("COPILOT_LLM_ENABLE") == "1":
         model_path = os.environ.get("COPILOT_MODEL_PATH") \
             or LLM_MODEL_DEFAULT_PATH
         if os.path.isfile(model_path):
@@ -1927,29 +1927,25 @@ class InterviewerCopilot(object):
         repository does not contain, or it denies tests that exist.
         """
         facts = project["facts"]
-        for lang in HARD_LANGS:
-            if tech_present(lang, facts):
-                continue
-            core = re.escape(lang)
-            patterns = (
-                r"(?:written|built|made|developed|coded|implemented|programmed)"
-                r"(?:\s+\w+){0,3}?\s+in\s+" + core + r"(?![a-z])",
-                r"\bi\s+(?:wrote|built|made|developed|coded)\b[^.;]{0,60}?\b"
-                + core + r"(?![a-z])",
-                r"\bit(?:'s| is)\s+(?:written|built|coded)\s+in\s+" + core + r"(?![a-z])",
-            )
-            if any(re.search(pattern, answer_lower) for pattern in patterns):
-                ev = first_code_evidence(facts)
-                return ("the answer says the project is written in %s, but no "
-                        "%s files exist in the repository" % (lang, lang),
+        claim = (r"^(?:(?:(?:the|this|my) (?:project|app|tool|code)|it) is"
+                 r"|it's|i (?:wrote|built|coded) (?:it|this|the (?:project|app|tool)))"
+                 r"(?: (?:entirely |fully )?(?:written|built|coded))?"
+                 r"(?: entirely| fully)? in ")
+        no_tests = (r"^(?:(?:the|this|my) (?:project|app|tool) has no (?:unit )?tests"
+                    r"|i never wrote any tests)(?: at all)?[.!]?$")
+        for sentence in split_sentences(answer_lower):
+            for lang in HARD_LANGS:
+                if not tech_present(lang, facts) and re.search(
+                        claim + re.escape(lang) + r"(?![a-z+#])", sentence):
+                    ev = first_code_evidence(facts)
+                    return ("the answer says the project is written in %s, but no "
+                            "%s files exist in the repository" % (lang, lang),
+                            [ev] if ev is not None else [])
+            if facts["test_files"] and re.search(no_tests, sentence):
+                ev = code_evidence(facts, facts["test_files"][0], 3)
+                return ("the answer says the project has no tests, but test files "
+                        "exist (for example %s)" % facts["test_files"][0],
                         [ev] if ev is not None else [])
-        if facts["test_files"] and re.search(
-                r"\bno\s+(?:unit\s+)?tests?\b|\bwithout\s+(?:any\s+)?tests?\b"
-                r"|\bnever\s+wrote\s+tests?\b", answer_lower):
-            ev = code_evidence(facts, facts["test_files"][0], 3)
-            return ("the answer says the project has no tests, but test files "
-                    "exist (for example %s)" % facts["test_files"][0],
-                    [ev] if ev is not None else [])
         return None
 
     @staticmethod
@@ -1968,7 +1964,8 @@ class InterviewerCopilot(object):
             self.projects[0] if self.projects else None)
         answer_tokens = content_tokens(candidate_answer)
         answer_lower = candidate_answer.lower()
-        matched = sorted(answer_tokens & project["vocab"]) if project else []
+        asked = content_tokens(spec["text"] + " " + self.question) if spec else set()
+        matched = sorted((answer_tokens & project["vocab"]) - asked) if project else []
         overlap = len(matched)
         self.max_overlap = max(self.max_overlap, overlap)
         if overlap >= SUBSTANTIVE_MIN:
@@ -2173,11 +2170,14 @@ class InterviewerCopilot(object):
             self.probe_notes_written += 1
         self.pending_probes = []
 
+    def _identity_hits(self, identity):
+        """How many of the candidate's name parts appear in a git identity."""
+        squashed = "".join(tokens(identity["name"] + " " + identity["email"].split("@")[0]))
+        names = self.candidate_tokens - {"resume", "curriculum", "vitae", "cv"}
+        return sum(1 for t in names if len(t) >= 3 and t in squashed)
+
     def _identity_matches(self, identity):
-        name_tokens = set(t for t in tokens(identity["name"]) if len(t) >= 2)
-        local = identity["email"].split("@")[0]
-        email_tokens = set(t for t in tokens(local) if len(t) >= 2)
-        return bool((name_tokens | email_tokens) & self.candidate_tokens)
+        return self._identity_hits(identity) >= 2
 
     def _project_verdict(self, project):
         """Conservative verdict. Returns (verdict, evidence, explanation).
@@ -2200,8 +2200,9 @@ class InterviewerCopilot(object):
                     "Turn %d contradicts the repository: %s."
                     % (first["turn"], first["description"]))
         identities = facts["identities"]
-        if len(identities) == 1 and self.candidate_tokens \
-                and not self._identity_matches(identities[0]) \
+        if len(identities) == 1 \
+                and len(self.candidate_tokens - {"resume", "curriculum", "vitae", "cv"}) >= 2 \
+                and self._identity_hits(identities[0]) == 0 \
                 and project["sole_claim"]:
             identity = identities[0]
             ev = list(evidence)
@@ -2473,8 +2474,8 @@ class InterviewerCopilot(object):
             fit_levels = [(entry.get("level") or 0)
                           for entry in report["job_fit"]]
             fit_sum = sum(fit_levels)
-            score = verdict_weight.get(report["verdict"], 1) * 100 \
-                + fit_sum * 10 + skill_sum
+            tier = verdict_weight.get(report["verdict"], 1)
+            score = fit_sum * 10 + skill_sum
             best_fit = None
             if report["job_fit"]:
                 best = max(range(len(report["job_fit"])),
@@ -2482,10 +2483,11 @@ class InterviewerCopilot(object):
                 if fit_levels[best] > 0:
                     best_fit = report["job_fit"][best]["requirement"]
             scored.append((candidate_id, score, report["verdict"],
-                           best_fit, fit_sum))
-        scored.sort(key=lambda entry: (-entry[1], entry[0]))
+                           best_fit, fit_sum, tier))
+        # The verdict tier sorts first, so no amount of points can cross it.
+        scored.sort(key=lambda entry: (-entry[5], -entry[1], entry[0]))
         ranking = []
-        for candidate_id, score, verdict, best_fit, fit_sum in scored:
+        for candidate_id, score, verdict, best_fit, fit_sum, _tier in scored:
             if best_fit is not None:
                 reason = ("%s (score %d): strongest job fit is \"%s\"."
                           % (verdict, score, one_line(best_fit)[:110]))
@@ -2501,13 +2503,18 @@ class InterviewerCopilot(object):
 # The program: one JSON request per line in, one JSON reply per line out.
 # ---------------------------------------------------------------------------
 
+METHODS = ("start", "suggest", "asked", "record", "notes", "report", "rank")
+
+
 def main():
     copilot = InterviewerCopilot()
     for line in sys.stdin:
         if not line.strip():
             continue
-        request = json.loads(line)
         try:
+            request = json.loads(line)
+            if request["method"] not in METHODS:
+                raise ValueError("unknown method")
             result = getattr(copilot, request["method"])(**(request.get("params") or {}))
             reply = {"result": {} if result is None else result}
         except Exception as exc:
